@@ -105,11 +105,11 @@ function addCaller(name, pattern, returnOffset, handler) {
     const address = find(name, pattern);
     if (address !== null) setTextCallers.set(address.add(returnOffset).toString(), handler);
 }
-addCaller("NameBox", "D8 00 00 00 49 C7 C0 FF FF FF FF 0F 1F 44 00 00 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8 ?? ?? ?? ??", 0x22, onName);
-addCaller("RecordTitle", "10 49 8B F8 48 C7 C3 FF FF FF FF 48 85 D2 75 0B 48 8B 01 FF 90 D8 00 00 00 EB 12 4C 8B C3 49 FF C0 42 80 3C 02 00 75 F6 E8 ?? ?? ?? ??", 0x2d, onUIText);
-addCaller("RecordDescription", "07 00 00 48 8B D6 E8 ?? ?? ?? ??", 0xb, onUIText);
-addCaller("RecordDetails", "F7 4C 8B C3 48 8B D7 E8 ?? ?? ?? ??", 0xc, onRecordDetails);
-addCaller("Choice", "D8 00 00 00 49 C7 C0 FF FF FF FF 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8 ?? ?? ?? ??", 0x1d, onUIText);
+addCaller("NameBox", "D8 00 00 00 49 C7 C0 FF FF FF FF 0F 1F 44 00 00 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8", 0x22, onName);
+addCaller("RecordTitle", "10 49 8B F8 48 C7 C3 FF FF FF FF 48 85 D2 75 0B 48 8B 01 FF 90 D8 00 00 00 EB 12 4C 8B C3 49 FF C0 42 80 3C 02 00 75 F6 E8", 0x2d, onUIText);
+addCaller("RecordDescription", "07 00 00 48 8B D6 E8", 0xb, onUIText);
+addCaller("RecordDetails", "F7 4C 8B C3 48 8B D7 E8", 0xc, onRecordDetails);
+addCaller("Choice", "D8 00 00 00 49 C7 C0 FF FF FF FF 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8", 0x1d, onUIText);
 
 const RDFG = 0x4644523c; // "<RDF" little endian
 
