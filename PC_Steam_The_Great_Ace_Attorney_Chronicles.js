@@ -14,7 +14,7 @@ const handlerLine = trans.send((s) => s, "250+");
 
 console.warn(`
 Known issues:
-- Only dialogue, narration and speaker names are captured (no Court Record, choices or menus).
+- Menus are not captured.
 - Lines of a scene that was already running when the script was attached are skipped until the next scene.
 `);
 
@@ -30,10 +30,14 @@ let lastLineId = -1;
 let currentName = "";
 let lastSentName = "";
 
-function clean(s) {
+function stripMarkup(s) {
     return s
         .replace(/<RT>[\s\S]*?<\/RT>/g, "")  // ruby reading: <RUBY><RB>弁護</RB><RT><COL ..>べんご</COL></RT></RUBY>
-        .replace(/<[^>]*>/g, "")              // commands and markup
+        .replace(/<[^>]*>/g, "");             // commands and markup
+}
+
+function clean(s) {
+    return stripMarkup(s)
         .replace(/\r?\n\u3000?/g, "")         // wrapped lines (and their indent)
         .trim();
 }
@@ -48,6 +52,18 @@ function onBlock(s) {
 
 function onName(s) {
     currentName = clean(s);
+}
+
+// Court Record title / description and choice buttons: each set in one go, merged by trans.send
+function onUIText(s) {
+    const text = clean(s);
+    if (text !== "") handlerLine(text);
+}
+
+// Court Record "details" pages: structured lists (■見出し / indented entries), keep the line breaks
+function onRecordDetails(s) {
+    const text = stripMarkup(s).replace(/\r\n/g, "\n").trim();
+    if (text !== "") handlerLine(text);
 }
 
 function onLine(id) {
@@ -79,8 +95,20 @@ function find(name, pattern) {
 const parseText = find("ParseText", "48 89 5C 24 08 57 48 83 EC 20 F6 41 10 10");
 // read flag for the page about to be shown: (?, message, int id, ?)
 const setReadFlag = find("SetReadFlag", "48 8B 89 30 09 00 00 48 85 C9 74 13 83 B9 A8 20 00 00 01");
-// name box: call setText(nameText, name, length)
-const nameSetText = find("NameSetText", "48 FF A0 D8 00 00 00 49 C7 C0 FF FF FF FF 0F 1F 44 00 00 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8");
+// text setter of GUI text objects: (text object, const char* text, int length); tail-jumps to a virtual
+const setText = find("SetText", "48 8B 01 41 B9 FF FF FF FF 48 FF A0");
+
+// setText call sites (pattern, offset of the return address from the match)
+const setTextCallers = new Map();
+function addCaller(name, pattern, returnOffset, handler) {
+    const address = find(name, pattern);
+    if (address !== null) setTextCallers.set(address.add(returnOffset).toString(), handler);
+}
+addCaller("NameBox", "D8 00 00 00 49 C7 C0 FF FF FF FF 0F 1F 44 00 00 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8 ?? ?? ?? ??", 0x22, onName);
+addCaller("RecordTitle", "10 49 8B F8 48 C7 C3 FF FF FF FF 48 85 D2 75 0B 48 8B 01 FF 90 D8 00 00 00 EB 12 4C 8B C3 49 FF C0 42 80 3C 02 00 75 F6 E8 ?? ?? ?? ??", 0x2d, onUIText);
+addCaller("RecordDescription", "07 00 00 48 8B D6 E8 ?? ?? ?? ??", 0xb, onUIText);
+addCaller("RecordDetails", "F7 4C 8B C3 48 8B D7 E8 ?? ?? ?? ??", 0xc, onRecordDetails);
+addCaller("Choice", "D8 00 00 00 49 C7 C0 FF FF FF FF 49 FF C0 42 80 3C 00 00 75 F6 48 8B D0 E8 ?? ?? ?? ??", 0x1d, onUIText);
 
 const RDFG = 0x4644523c; // "<RDF" little endian
 
@@ -102,11 +130,12 @@ if (setReadFlag !== null) {
     });
 }
 
-if (nameSetText !== null) {
-    // hook the call instruction itself: rdx = name, r8 = length
-    Interceptor.attach(nameSetText.add(0x20), {
-        onEnter() {
-            onName(this.context.rdx.readUtf8String(this.context.r8.toInt32()));
+if (setText !== null && setTextCallers.size !== 0) {
+    Interceptor.attach(setText, {
+        onEnter(args) {
+            const handler = setTextCallers.get(this.returnAddress.toString());
+            if (handler === undefined) return;
+            handler(args[1].readUtf8String(args[2].toInt32()));
         }
     });
 }
