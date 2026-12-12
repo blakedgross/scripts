@@ -54,10 +54,11 @@ function onName(s) {
     currentName = clean(s);
 }
 
-// Court Record title / description and choice buttons: each set in one go, merged by trans.send
+// Court Record title / description and choice buttons: each set in one go, merged by trans.send.
+// Choice buttons are initialized with the placeholder "ダミー" when a chapter loads.
 function onUIText(s) {
     const text = clean(s);
-    if (text !== "") handlerLine(text);
+    if (text !== "" && text !== "ダミー") handlerLine(text);
 }
 
 // Court Record "details" pages: structured lists (■見出し / indented entries), keep the line breaks
