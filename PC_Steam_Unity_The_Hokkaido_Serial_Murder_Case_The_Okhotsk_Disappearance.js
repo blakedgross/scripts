@@ -15,6 +15,7 @@ const handlerLine = trans.send((s) => s, "250+");
 
 const IMAGE = "Scenes";
 const NS = "Scenes.Investigation";
+const FILE_NS = "Scenes.InvestigationFile";
 
 const offset = (className, fieldName) => Mono.findField(IMAGE, className, fieldName).offset;
 const tmpTextOffset = Mono.findField("Unity.TextMeshPro", "TMPro.TMP_Text", "m_text").offset;
@@ -63,31 +64,81 @@ function onLine(args) {
 Mono.setHook(IMAGE, `${NS}.TextWindow`, "SetText", 1, { onEnter: onLine });
 Mono.setHook(IMAGE, `${NS}.TextWindow`, "AppendText", 1, { onEnter: onLine });
 
+// Selector lists: Apply() fills List<Item> Items from nodes; send caption + item labels
+function hookSelector(selectorClass, itemClass, itemLabelField) {
+    const captionOffset = offset(selectorClass, "CaptionLabel");
+    const itemsOffset = offset(selectorClass, "Items");
+    const itemLabelOffset = offset(itemClass, itemLabelField);
+    Mono.setHook(IMAGE, selectorClass, "Apply", 0, {
+        onEnter(args) {
+            this.thiz = args[0];
+        },
+        onLeave() {
+            const lines = [];
+            const caption = readLabel(this.thiz.add(captionOffset).readPointer());
+            if (caption !== "") lines.push(caption);
+
+            const list = this.thiz.add(itemsOffset).readPointer();
+            if (!list.isNull()) {
+                const items = list.add(listItemsOffset).readPointer();
+                const size = list.add(listSizeOffset).readS32();
+                for (let i = 0; i < size; i++) {
+                    const item = items.add(arrayDataOffset + i * Process.pointerSize).readPointer();
+                    if (item.isNull()) continue;
+                    const label = readLabel(item.add(itemLabelOffset).readPointer());
+                    if (label !== "") lines.push(label);
+                }
+            }
+            sendMenu(lines.join("\n"));
+        }
+    });
+}
+
 // Command lists (場所移動 / 人に聞け / 調べろ ... and their sub-lists)
-const captionOffset = offset(`${NS}.CommandSelector`, "CaptionLabel");
-const itemsOffset = offset(`${NS}.CommandSelector`, "Items");
-const itemLabelOffset = offset(`${NS}.CommandItem`, "Label");
-Mono.setHook(IMAGE, `${NS}.CommandSelector`, "Apply", 0, {
+hookSelector(`${NS}.CommandSelector`, `${NS}.CommandItem`, "Label");
+
+// 人物詳細: person list
+hookSelector(`${FILE_NS}.CharacterProfile.PersonSelector`, `${FILE_NS}.CharacterProfile.PersonItem`, "NameLabel");
+
+// 人物詳細: profile. The labels are filled by a coroutine, so read them on
+// Tick and send when the shown profile changes.
+const profileClass = `${FILE_NS}.CharacterProfile.CharacterProfileProcess`;
+const profileNameOffset = offset(profileClass, "NameLabel");
+const profileRubyOffset = offset(profileClass, "RubyLabel");
+const profileBodyOffset = offset(profileClass, "BodyLabel");
+let lastProfile = "";
+Mono.setHook(IMAGE, profileClass, "Tick", 1, {
+    onEnter(args) {
+        const thiz = args[0];
+        const name = readLabel(thiz.add(profileNameOffset).readPointer());
+        if (name === "") return;
+        const ruby = readLabel(thiz.add(profileRubyOffset).readPointer());
+        const body = readLabel(thiz.add(profileBodyOffset).readPointer());
+        const text = (ruby === "" ? name : name + "（" + ruby + "）") + (body === "" ? "" : "\n" + body);
+        if (text === lastProfile) return;
+        lastProfile = text;
+        handlerLine(text);
+    }
+});
+
+// 捜査マップ: spot name, area, introduction and memo
+const spotClass = `${FILE_NS}.InvestigationMapViewer.SpotInformation`;
+const spotLabelOffsets = ["AreaNameLabel", "SpotNameLabel", "IntroductionLabel", "MemoLabel"].map((f) => offset(spotClass, f));
+let lastSpot = "";
+Mono.setHook(IMAGE, spotClass, "UpdateUI", 1, {
     onEnter(args) {
         this.thiz = args[0];
     },
     onLeave() {
         const lines = [];
-        const caption = readLabel(this.thiz.add(captionOffset).readPointer());
-        if (caption !== "") lines.push(caption);
-
-        const list = this.thiz.add(itemsOffset).readPointer();
-        if (!list.isNull()) {
-            const items = list.add(listItemsOffset).readPointer();
-            const size = list.add(listSizeOffset).readS32();
-            for (let i = 0; i < size; i++) {
-                const item = items.add(arrayDataOffset + i * Process.pointerSize).readPointer();
-                if (item.isNull()) continue;
-                const label = readLabel(item.add(itemLabelOffset).readPointer());
-                if (label !== "") lines.push(label);
-            }
+        for (const o of spotLabelOffsets) {
+            const label = readLabel(this.thiz.add(o).readPointer());
+            if (label !== "" && !lines.includes(label)) lines.push(label);
         }
-        sendMenu(lines.join("\n"));
+        const text = lines.join("\n");
+        if (text === "" || text === lastSpot) return;
+        lastSpot = text;
+        handlerLine(text);
     }
 });
 
