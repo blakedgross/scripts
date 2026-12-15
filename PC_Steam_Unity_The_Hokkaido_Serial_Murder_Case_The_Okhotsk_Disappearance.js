@@ -17,8 +17,20 @@ const IMAGE = "Scenes";
 const NS = "Scenes.Investigation";
 const FILE_NS = "Scenes.InvestigationFile";
 
-const offset = (className, fieldName) => Mono.findField(IMAGE, className, fieldName).offset;
-const tmpTextOffset = Mono.findField("Unity.TextMeshPro", "TMPro.TMP_Text", "m_text").offset;
+function fieldOffsets(image, className, ...fields) {
+    const offsets = [];
+    for (const field of fields) {
+        const info = Mono.findField(image, className, field);
+        if (info == null) {
+            console.warn(`Missing field: ${image} ${className}.${field}`);
+            return null;
+        }
+        offsets.push(info.offset);
+    }
+    return offsets;
+}
+
+const tmpTextOffsets = fieldOffsets("Unity.TextMeshPro", "TMPro.TMP_Text", "m_text");
 const listItemsOffset = Process.pointerSize * 2; // List<T>._items
 const listSizeOffset = Process.pointerSize * 3;  // List<T>._size
 const arrayDataOffset = Process.pointerSize * 4; // T[] elements
@@ -35,8 +47,12 @@ function readString(p) {
     return p.isNull() ? "" : p.readMonoString();
 }
 
+function labelTextPointer(tmp) {
+    return tmp.isNull() ? tmp : tmp.add(tmpTextOffsets[0]).readPointer();
+}
+
 function readLabel(tmp) {
-    return tmp.isNull() ? "" : cleanText(readString(tmp.add(tmpTextOffset).readPointer()));
+    return cleanText(readString(labelTextPointer(tmp)));
 }
 
 // The command list reopens after every answer and re-applies when the cursor
@@ -66,9 +82,12 @@ Mono.setHook(IMAGE, `${NS}.TextWindow`, "AppendText", 1, { onEnter: onLine });
 
 // Selector lists: Apply() fills List<Item> Items from nodes; send caption + item labels
 function hookSelector(selectorClass, itemClass, itemLabelField) {
-    const captionOffset = offset(selectorClass, "CaptionLabel");
-    const itemsOffset = offset(selectorClass, "Items");
-    const itemLabelOffset = offset(itemClass, itemLabelField);
+    if (tmpTextOffsets === null) return;
+    const selectorOffsets = fieldOffsets(IMAGE, selectorClass, "CaptionLabel", "Items");
+    const itemOffsets = fieldOffsets(IMAGE, itemClass, itemLabelField);
+    if (selectorOffsets === null || itemOffsets === null) return;
+    const [captionOffset, itemsOffset] = selectorOffsets;
+    const [itemLabelOffset] = itemOffsets;
     Mono.setHook(IMAGE, selectorClass, "Apply", 0, {
         onEnter(args) {
             this.thiz = args[0];
@@ -100,60 +119,114 @@ hookSelector(`${NS}.CommandSelector`, `${NS}.CommandItem`, "Label");
 // 人物詳細: person list
 hookSelector(`${FILE_NS}.CharacterProfile.PersonSelector`, `${FILE_NS}.CharacterProfile.PersonItem`, "NameLabel");
 
-// 人物詳細: profile. The labels are filled by a coroutine, so read them on
-// Tick and send when the shown profile changes.
-const profileClass = `${FILE_NS}.CharacterProfile.CharacterProfileProcess`;
-const profileNameOffset = offset(profileClass, "NameLabel");
-const profileRubyOffset = offset(profileClass, "RubyLabel");
-const profileBodyOffset = offset(profileClass, "BodyLabel");
-let lastProfile = "";
-Mono.setHook(IMAGE, profileClass, "Tick", 1, {
-    onEnter(args) {
-        const thiz = args[0];
-        const name = readLabel(thiz.add(profileNameOffset).readPointer());
-        if (name === "") return;
-        const ruby = readLabel(thiz.add(profileRubyOffset).readPointer());
-        const body = readLabel(thiz.add(profileBodyOffset).readPointer());
-        const text = (ruby === "" ? name : name + "（" + ruby + "）") + (body === "" ? "" : "\n" + body);
-        if (text === lastProfile) return;
-        lastProfile = text;
-        handlerLine(text);
+// 人物詳細: publish the profile after the iterator that updates its labels finishes.
+function hookProfile() {
+    if (tmpTextOffsets === null) return;
+    const className = `${FILE_NS}.CharacterProfile.CharacterProfileProcess`;
+    const offsets = fieldOffsets(IMAGE, className, "NameLabel", "RubyLabel", "BodyLabel");
+    if (offsets === null) return;
+
+    const ownerClass = Mono.findClass(IMAGE, className);
+    const module = Mono._module;
+    const nestedExport = module.findExportByName("il2cpp_class_get_nested_types");
+    const nameExport = module.findExportByName("il2cpp_class_get_name");
+    if (nestedExport === null || nameExport === null) {
+        console.warn(`Cannot enumerate profile iterators: ${className}`);
+        return;
     }
-});
+    const nextNested = new NativeFunction(nestedExport, "pointer", ["pointer", "pointer"]);
+    const getName = new NativeFunction(nameExport, "pointer", ["pointer"]);
+    const iter = Memory.alloc(Process.pointerSize);
+    iter.writePointer(ptr(0));
+
+    const latestWriter = new Map();
+    let lastProfile = "";
+    let hooked = false;
+    const snapshot = (owner) => offsets.map((offset) => labelTextPointer(owner.add(offset).readPointer()));
+
+    for (let nested; !(nested = nextNested(ownerClass.handle, iter)).isNull();) {
+        const iteratorClass = `${className}$${getName(nested).readCString()}`;
+        const ownerField = Mono.findField(IMAGE, iteratorClass, "<>4__this");
+        if (ownerField == null) continue;
+        const moveNext = Mono.findMethod(IMAGE, iteratorClass, "MoveNext", 0);
+        if (moveNext == null) continue;
+
+        const listener = Mono.setHook(moveNext, {
+            onEnter(args) {
+                this.iterator = args[0];
+                this.owner = this.iterator.add(ownerField.offset).readPointer();
+                if (!this.owner.isNull()) this.before = snapshot(this.owner);
+            },
+            onLeave(retval) {
+                if (this.before === undefined) return;
+                const after = snapshot(this.owner);
+                const ownerKey = this.owner.toString();
+                if (after.some((value, i) => !value.equals(this.before[i]))) {
+                    latestWriter.set(ownerKey, this.iterator);
+                }
+                if ((retval.toInt32() & 0xff) !== 0 ||
+                    !latestWriter.get(ownerKey)?.equals(this.iterator)) return;
+
+                latestWriter.delete(ownerKey);
+                const [name, ruby, body] = after.map((value) => cleanText(readString(value)));
+                if (name === "") return;
+                const text = (ruby === "" ? name : `${name}（${ruby}）`) + (body === "" ? "" : "\n" + body);
+                if (text === lastProfile) return;
+                lastProfile = text;
+                handlerLine(text);
+            }
+        });
+        if (listener != null) hooked = true;
+    }
+    if (!hooked) console.warn(`No profile iterators hooked: ${className}`);
+}
+hookProfile();
 
 // 捜査マップ: spot name, area, introduction and memo
-const spotClass = `${FILE_NS}.InvestigationMapViewer.SpotInformation`;
-const spotLabelOffsets = ["AreaNameLabel", "SpotNameLabel", "IntroductionLabel", "MemoLabel"].map((f) => offset(spotClass, f));
-let lastSpot = "";
-Mono.setHook(IMAGE, spotClass, "UpdateUI", 1, {
-    onEnter(args) {
-        this.thiz = args[0];
-    },
-    onLeave() {
-        const lines = [];
-        for (const o of spotLabelOffsets) {
-            const label = readLabel(this.thiz.add(o).readPointer());
-            if (label !== "" && !lines.includes(label)) lines.push(label);
+function hookSpot() {
+    if (tmpTextOffsets === null) return;
+    const spotClass = `${FILE_NS}.InvestigationMapViewer.SpotInformation`;
+    const offsets = fieldOffsets(IMAGE, spotClass, "AreaNameLabel", "SpotNameLabel", "IntroductionLabel", "MemoLabel");
+    if (offsets === null) return;
+
+    let lastSpot = "";
+    Mono.setHook(IMAGE, spotClass, "UpdateUI", 1, {
+        onEnter(args) {
+            this.thiz = args[0];
+        },
+        onLeave() {
+            const lines = [];
+            for (const offset of offsets) {
+                const label = readLabel(this.thiz.add(offset).readPointer());
+                if (label !== "" && !lines.includes(label)) lines.push(label);
+            }
+            const text = lines.join("\n");
+            if (text === "" || text === lastSpot) return;
+            lastSpot = text;
+            handlerLine(text);
         }
-        const text = lines.join("\n");
-        if (text === "" || text === lastSpot) return;
-        lastSpot = text;
-        handlerLine(text);
-    }
-});
+    });
+}
+hookSpot();
 
 // Phone book (電話をかけろ): one entry per item, merged by the handler
-const dialNameOffset = offset(`${NS}.Gimmicks.Dialing.CommandNode`, "_name");
-const dialNumberOffset = offset(`${NS}.Gimmicks.Dialing.CommandNode`, "_number");
-Mono.setHook(IMAGE, `${NS}.Gimmicks.Dialing.CommandItem`, "Setup", 2, {
-    onEnter(args) {
-        const node = args[1];
-        if (node.isNull()) return;
-        const name = cleanText(readString(node.add(dialNameOffset).readPointer()));
-        const number = cleanText(readString(node.add(dialNumberOffset).readPointer()));
-        handlerLine(number === "" ? name : name + "　" + number);
-    }
-});
+function hookPhoneBook() {
+    const offsets = fieldOffsets(IMAGE, `${NS}.Gimmicks.Dialing.CommandNode`, "_name", "_number");
+    if (offsets === null) return;
+    const [nameOffset, numberOffset] = offsets;
+
+    Mono.setHook(IMAGE, `${NS}.Gimmicks.Dialing.CommandItem`, "Setup", 2, {
+        onEnter(args) {
+            const node = args[1];
+            if (node.isNull()) return;
+            const name = cleanText(readString(node.add(nameOffset).readPointer()));
+            const number = cleanText(readString(node.add(numberOffset).readPointer()));
+            if (name === "" && number === "") return;
+            handlerLine(name !== "" && number !== "" ? name + "　" + number : name || number);
+        }
+    });
+}
+hookPhoneBook();
 
 // Choices: Setup(int id, string label, UnityAction onClick)
 Mono.setHook(IMAGE, `${NS}.Gimmicks.ChoiceBanner`, "Setup", 3, {
@@ -164,16 +237,23 @@ Mono.setHook(IMAGE, `${NS}.Gimmicks.ChoiceBanner`, "Setup", 3, {
 });
 
 // Notifications (「人物相関図」が更新されました。)
-const bannerTitleOffset = Mono.findField("GS", "GS.UI.NotificationBanner", "TitleLabel").offset;
-const bannerMessageOffset = Mono.findField("GS", "GS.UI.NotificationBanner", "MessageLabel").offset;
-Mono.setHook("GS", "GS.UI.NotificationBanner", "Setup", 2, {
-    onEnter(args) {
-        this.thiz = args[0];
-    },
-    onLeave() {
-        const title = readLabel(this.thiz.add(bannerTitleOffset).readPointer());
-        const message = readLabel(this.thiz.add(bannerMessageOffset).readPointer());
-        const text = [title, message].filter((s) => s !== "").join("\n");
-        if (text !== "") handlerLine(text);
-    }
-});
+function hookNotification() {
+    if (tmpTextOffsets === null) return;
+    const bannerClass = "GS.UI.NotificationBanner";
+    const offsets = fieldOffsets("GS", bannerClass, "TitleLabel", "MessageLabel");
+    if (offsets === null) return;
+    const [titleOffset, messageOffset] = offsets;
+
+    Mono.setHook("GS", bannerClass, "Setup", 2, {
+        onEnter(args) {
+            this.thiz = args[0];
+        },
+        onLeave() {
+            const title = readLabel(this.thiz.add(titleOffset).readPointer());
+            const message = readLabel(this.thiz.add(messageOffset).readPointer());
+            const text = [title, message].filter((s) => s !== "").join("\n");
+            if (text !== "") handlerLine(text);
+        }
+    });
+}
+hookNotification();
